@@ -14,3 +14,6 @@ Headless, zero-UI Rust AI gateway implementing LiteLLM + OpenAI + Anthropic + Ne
 - `POST /key/generate`, `GET /key/info`, `POST /key/update`, `POST /key/delete`
 - `GET /user/info`, `GET /spend/logs`
 - `GET /api/status`, `GET /api/user/self` (New-API / Sub2API compatibility)
+
+## Secrets & Vault Governance
+- See [docs/vault-kv-paths.md](docs/vault-kv-paths.md) for the Vault KV v2 path contract (`kv/<env>/services/ai-gateway/...`), provider schemas (`google-aistudio`, `openai`, `aws-bedrock-claude`), least-privilege policies, and rotation runbook.
