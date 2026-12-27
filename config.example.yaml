@@ -1,11 +1,52 @@
 # Centralized upstream LLM provider pool (real keys stay on the server only)
+# Strict No Claude policy: neither direct Anthropic nor AWS Bedrock Claude is enabled.
 upstreams:
+  - id: google-aistudio
+    kind: openai
+    base_url: https://generativelanguage.googleapis.com/v1beta/openai
+    api_key_env: UPSTREAM_GOOGLE_AISTUDIO_API_KEY
+    priority: 10
+    enabled: true
+    models:
+      - id: gemini-3.5-flash-lite
+        upstream_model: gemini-3.5-flash-lite
+        input_cost_per_1m: 0.10
+        output_cost_per_1m: 0.40
+      - id: gemini-3.5-flash
+        upstream_model: gemini-3.5-flash
+        input_cost_per_1m: 0.30
+        output_cost_per_1m: 2.50
+      - id: gemini-3.8-flash
+        upstream_model: gemini-3.8-flash
+        input_cost_per_1m: 0.30
+        output_cost_per_1m: 2.50
+      - id: gemini-3.1-pro-preview
+        upstream_model: gemini-3.1-pro-preview
+        input_cost_per_1m: 1.25
+        output_cost_per_1m: 10.00
+
+  - id: openai
+    kind: openai
+    base_url: https://api.openai.com/v1
+    api_key_env: UPSTREAM_OPENAI_API_KEY
+    priority: 20
+    enabled: false
+    models:
+      - id: gpt-5
+        upstream_model: gpt-5
+        input_cost_per_1m: 2.50
+        output_cost_per_1m: 10.00
+      - id: gpt-4.1
+        upstream_model: gpt-4.1
+        input_cost_per_1m: 2.00
+        output_cost_per_1m: 8.00
+
   - id: deepseek-official
     kind: deepseek
     base_url: https://api.deepseek.com
     api_key_env: UPSTREAM_DEEPSEEK_API_KEY
-    priority: 10
-    enabled: true
+    priority: 30
+    enabled: false
     models:
       - id: deepseek-chat
         upstream_model: deepseek-chat
@@ -15,31 +56,3 @@ upstreams:
         upstream_model: deepseek-reasoner
         input_cost_per_1m: 0.55
         output_cost_per_1m: 2.19
-
-  - id: newapi-pool
-    kind: new_api
-    base_url: https://newapi.internal.svc.plus
-    api_key_env: UPSTREAM_NEWAPI_API_KEY
-    priority: 20
-    enabled: false
-    models:
-      - id: deepseek-chat
-        upstream_model: deepseek-chat
-        input_cost_per_1m: 0.27
-        output_cost_per_1m: 1.10
-      - id: claude-sonnet-4-5
-        upstream_model: claude-sonnet-4-5
-        input_cost_per_1m: 3.00
-        output_cost_per_1m: 15.00
-
-  - id: sub2api-pool
-    kind: sub2api
-    base_url: https://sub2api.internal.svc.plus
-    api_key_env: UPSTREAM_SUB2API_API_KEY
-    priority: 30
-    enabled: false
-    models:
-      - id: gpt-5
-        upstream_model: gpt-5
-        input_cost_per_1m: 2.50
-        output_cost_per_1m: 10.00
