@@ -286,11 +286,7 @@ async fn proxy_completion(
             && let Some(obj) = req_body.as_object_mut() {
                 obj.insert("model".to_string(), Value::String(mapped.clone()));
             }
-        let url = format!(
-            "{}{}",
-            upstream.base_url.trim_end_matches('/'),
-            endpoint_path
-        );
+        let url = join_upstream_url(&upstream.base_url, endpoint_path);
 
         let mut req = state.http.post(&url).json(&req_body);
         if let Some(key) = upstream.resolve_api_key() {
@@ -409,6 +405,16 @@ async fn proxy_completion(
     }
 
     error_json(last_err_status, "upstream_unavailable", &last_err_msg)
+}
+
+pub fn join_upstream_url(base_url: &str, endpoint_path: &str) -> String {
+    let base = base_url.trim_end_matches('/');
+    if (base.ends_with("/v1") || base.ends_with("/v1beta/openai") || base.ends_with("/openai"))
+        && let Some(stripped) = endpoint_path.strip_prefix("/v1")
+    {
+        return format!("{base}{stripped}");
+    }
+    format!("{base}{endpoint_path}")
 }
 
 fn extract_usage_from_json(body: &[u8]) -> (i64, i64, i64) {

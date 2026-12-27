@@ -225,3 +225,23 @@ async fn test_multi_tenant_virtual_key_quota_and_isolation() {
     assert_eq!(self_json["data"]["quota"], 0);
     assert_eq!(self_json["data"]["used_quota"], 500000);
 }
+
+#[test]
+fn test_join_upstream_url_avoids_duplicate_v1() {
+    use litellm_rs::proxy::join_upstream_url;
+    assert_eq!(
+        join_upstream_url(
+            "https://generativelanguage.googleapis.com/v1beta/openai",
+            "/v1/chat/completions"
+        ),
+        "https://generativelanguage.googleapis.com/v1beta/openai/chat/completions"
+    );
+    assert_eq!(
+        join_upstream_url("https://api.openai.com/v1/", "/v1/chat/completions"),
+        "https://api.openai.com/v1/chat/completions"
+    );
+    assert_eq!(
+        join_upstream_url("https://api.deepseek.com", "/v1/chat/completions"),
+        "https://api.deepseek.com/v1/chat/completions"
+    );
+}
