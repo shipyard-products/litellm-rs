@@ -1,6 +1,6 @@
 # AI Gateway (`litellm-rs`) Vault KV v2 Path Contract
 
-This document defines the Vault KV v2 path layout, field schemas, least-privilege policies, runtime environment mapping, and rotation procedures for `litellm-rs` and its upstream LLM providers (`google-aistudio`, `openai`, and `aws-bedrock-claude`).
+This document defines the Vault KV v2 path layout, field schemas, least-privilege policies, runtime environment mapping, and rotation procedures for `litellm-rs` and its upstream LLM providers (`google-aistudio`, `openai`, `aws-bedrock-claude`, and `deepseek`).
 
 > **Security rule:** Never commit secret values to Git, YAML, Terraform variables, CI logs, or artifacts. Always populate credentials via stdin JSON or the Vault UI.
 
@@ -15,7 +15,8 @@ kv/<env>/services/ai-gateway/
 └── providers/
     ├── google-aistudio               # Google AI Studio API key (aistudio.google.com)
     ├── openai                        # OpenAI API key (project-scoped service account recommended)
-    └── aws-bedrock-claude            # AWS Enterprise Claude Code (Amazon Bedrock)
+    ├── aws-bedrock-claude            # AWS Enterprise Claude Code (Amazon Bedrock ONLY — direct Anthropic API keys rejected)
+    └── deepseek                      # DeepSeek official API key
 ```
 
 In Vault HTTP API / HCL policies, KV v2 paths resolve to `kv/data/<env>/services/ai-gateway/...` and metadata to `kv/metadata/<env>/services/ai-gateway/...`.
@@ -23,7 +24,7 @@ In Vault HTTP API / HCL policies, KV v2 paths resolve to `kv/data/<env>/services
 ### Separation Rationale
 
 - **One provider per path:** Revoking or rotating a single provider key only impacts that path and its upstream pool.
-- **AWS Bedrock isolated from direct Anthropic:** Enterprise Claude Code via Bedrock uses AWS authentication/billing and must not share a path with direct Anthropic API keys.
+- **Enterprise Bedrock only for Claude:** Claude models and Claude Code are strictly restricted to AWS Enterprise Bedrock (`providers/aws-bedrock-claude`). Direct Anthropic official API keys (`providers/anthropic`) are unsupported, rejected by policy, and explicitly denied in Vault ACLs.
 - **Legacy compatibility note:** Existing `kv/<env>/ai-aggregator/litellm/...` paths remain untouched for legacy UAT automation. All new `litellm-rs` / XWorkmate Remote Desktop workloads use `kv/<env>/services/ai-gateway/...`.
 
 ## 2. Field Schemas
@@ -82,7 +83,20 @@ Supports three mutually distinct authentication modes controlled by `auth_mode`:
 | `rotated_at` | Recommended | `""` (ISO-8601) | Last rotation timestamp |
 | `status` | Yes | `pending_key` → `active` | Lifecycle marker |
 
-### 2.4 `kv/<env>/services/ai-gateway/runtime/litellm-rs`
+### 2.4 `kv/<env>/services/ai-gateway/providers/deepseek`
+
+| Key | Required | Default / Example | Description |
+| --- | --- | --- | --- |
+| `api_key` | Yes | `""` (initialized) | DeepSeek official API key |
+| `base_url` | Yes | `https://api.deepseek.com` | DeepSeek API base URL |
+| `allowed_models` | Recommended | `deepseek-chat,deepseek-reasoner` | Comma-separated model allowlist |
+| `monthly_budget_usd` | Recommended | `100` | Upstream monthly soft budget ceiling |
+| `owner` | Yes | `platform-ops` | Secret owner team |
+| `rotation_interval_days` | Yes | `90` | Target rotation cadence |
+| `rotated_at` | Recommended | `""` (ISO-8601) | Last rotation timestamp |
+| `status` | Yes | `pending_key` → `active` | Lifecycle marker |
+
+### 2.5 `kv/<env>/services/ai-gateway/runtime/litellm-rs`
 
 | Key | Required | Default / Example | Description |
 | --- | --- | --- | --- |
@@ -97,8 +111,8 @@ Supports three mutually distinct authentication modes controlled by `auth_mode`:
 
 | Policy | Consumer | Scope |
 | --- | --- | --- |
-| `prod-litellm-rs-reader` | `litellm-rs` runtime node / workload identity | Exact `read` on 4 `kv/data/prod/services/ai-gateway/...` paths only (no `list`, no wildcards) |
-| `prod-ai-gateway-secrets-admin` | Secret owner / protected rotation job | `create`, `update`, `read`, `list` under `kv/{data,metadata}/prod/services/ai-gateway/*` (no `destroy`/`delete`) |
+| `prod-litellm-rs-reader` | `litellm-rs` runtime node / workload identity | Exact `read` on 5 `kv/data/prod/services/ai-gateway/...` paths only (no `list`, no wildcards, explicit `deny` on `providers/anthropic`) |
+| `prod-ai-gateway-secrets-admin` | Secret owner / protected rotation job | `create`, `update`, `read`, `list` under `kv/{data,metadata}/prod/services/ai-gateway/*` (no `destroy`/`delete`, explicit `deny` on `providers/anthropic`) |
 | `prod-ai-gateway-secrets-auditor` | Security / compliance audit | `read`, `list` on `kv/metadata/prod/services/ai-gateway/*` only (no plaintext `kv/data/*`) |
 
 ```hcl
@@ -115,6 +129,12 @@ path "kv/data/prod/services/ai-gateway/providers/openai" {
 path "kv/data/prod/services/ai-gateway/providers/aws-bedrock-claude" {
   capabilities = ["read"]
 }
+path "kv/data/prod/services/ai-gateway/providers/deepseek" {
+  capabilities = ["read"]
+}
+path "kv/data/prod/services/ai-gateway/providers/anthropic" {
+  capabilities = ["deny"]
+}
 
 # prod-ai-gateway-secrets-admin
 path "kv/data/prod/services/ai-gateway/*" {
@@ -122,6 +142,12 @@ path "kv/data/prod/services/ai-gateway/*" {
 }
 path "kv/metadata/prod/services/ai-gateway/*" {
   capabilities = ["create", "update", "read", "list"]
+}
+path "kv/data/prod/services/ai-gateway/providers/anthropic" {
+  capabilities = ["deny"]
+}
+path "kv/metadata/prod/services/ai-gateway/providers/anthropic" {
+  capabilities = ["deny"]
 }
 
 # prod-ai-gateway-secrets-auditor
@@ -142,6 +168,7 @@ Rendered by Ansible / External Secrets Operator to `0600 root:root`:
 | `DATABASE_URL` | `kv/prod/services/ai-gateway/runtime/litellm-rs#database_url` |
 | `UPSTREAM_GOOGLE_AISTUDIO_API_KEY` | `kv/prod/services/ai-gateway/providers/google-aistudio#api_key` |
 | `UPSTREAM_OPENAI_API_KEY` | `kv/prod/services/ai-gateway/providers/openai#api_key` |
+| `UPSTREAM_DEEPSEEK_API_KEY` | `kv/prod/services/ai-gateway/providers/deepseek#api_key` |
 | `AWS_REGION` | `kv/prod/services/ai-gateway/providers/aws-bedrock-claude#aws_region` |
 | `AWS_BEARER_TOKEN_BEDROCK` | `kv/prod/services/ai-gateway/providers/aws-bedrock-claude#bedrock_bearer_token` |
 | `AWS_ACCESS_KEY_ID` | `kv/prod/services/ai-gateway/providers/aws-bedrock-claude#aws_access_key_id` |
