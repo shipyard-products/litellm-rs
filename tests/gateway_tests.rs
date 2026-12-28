@@ -1,6 +1,6 @@
 use axum::body::Body;
 use axum::http::{Request, StatusCode};
-use axum::routing::post;
+use axum::routing::{get, post};
 use axum::{Json, Router};
 use http_body_util::BodyExt;
 use litellm_rs::config::{AppConfig, ModelPricing, UpstreamConfig, UpstreamKind};
@@ -8,6 +8,7 @@ use litellm_rs::store::Store;
 use litellm_rs::{AppState, build_router};
 use serde_json::{Value, json};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use tower::ServiceExt;
 
 async fn spawn_mock_upstream() -> String {
@@ -58,6 +59,9 @@ async fn make_test_app(upstream_url: String) -> Router {
             api_key_env: None,
             priority: 10,
             enabled: true,
+            discover_models: true,
+            default_input_cost_per_1m: 0.5,
+            default_output_cost_per_1m: 1.5,
             models: vec![ModelPricing {
                 id: "deepseek-chat".to_string(),
                 upstream_model: Some("deepseek-v3".to_string()),
@@ -244,4 +248,199 @@ fn test_join_upstream_url_avoids_duplicate_v1() {
         join_upstream_url("https://api.deepseek.com", "/v1/chat/completions"),
         "https://api.deepseek.com/v1/chat/completions"
     );
+    assert_eq!(
+        join_upstream_url(
+            "https://generativelanguage.googleapis.com/v1beta/openai",
+            "/v1/models"
+        ),
+        "https://generativelanguage.googleapis.com/v1beta/openai/models"
+    );
+}
+
+#[tokio::test]
+async fn test_live_model_discovery_ttl_cache_no_claude_and_fallback() {
+    let hits = Arc::new(AtomicUsize::new(0));
+    let hits_clone = Arc::clone(&hits);
+    let mock_upstream = Router::new()
+        .route(
+            "/v1beta/openai/models",
+            get(move || {
+                let hits = Arc::clone(&hits_clone);
+                async move {
+                    hits.fetch_add(1, Ordering::SeqCst);
+                    Json(json!({
+                        "object": "list",
+                        "data": [
+                            { "id": "models/gemini-3.5-flash-lite" },
+                            { "id": "models/gemini-4-neon" },
+                            { "id": "models/gemini-4-carbon" },
+                            { "id": "models/claude-sonnet-4-5" },
+                            { "id": "anthropic/claude-opus" }
+                        ]
+                    }))
+                }
+            }),
+        )
+        .route(
+            "/v1beta/openai/chat/completions",
+            post(|Json(body): Json<Value>| async move {
+                let model = body
+                    .get("model")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("unknown")
+                    .to_string();
+                Json(json!({
+                    "id": "chatcmpl-live",
+                    "object": "chat.completion",
+                    "model": model,
+                    "choices": [{
+                        "index": 0,
+                        "message": { "role": "assistant", "content": "ok" },
+                        "finish_reason": "stop"
+                    }],
+                    "usage": { "prompt_tokens": 10, "completion_tokens": 10, "total_tokens": 20 }
+                }))
+            }),
+        );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        axum::serve(listener, mock_upstream).await.unwrap();
+    });
+
+    let cfg = AppConfig {
+        listen_addr: "127.0.0.1:0".to_string(),
+        database_url: "sqlite::memory:".to_string(),
+        master_key: "sk-master-live".to_string(),
+        request_timeout_secs: 10,
+        upstreams: vec![
+            UpstreamConfig {
+                id: "google-aistudio".to_string(),
+                kind: UpstreamKind::Openai,
+                base_url: format!("http://{addr}/v1beta/openai"),
+                api_key: Some("fake-key".to_string()),
+                api_key_env: None,
+                priority: 10,
+                enabled: true,
+                discover_models: true,
+                default_input_cost_per_1m: 0.3,
+                default_output_cost_per_1m: 2.5,
+                models: vec![ModelPricing {
+                    id: "gemini-3.5-flash-lite".to_string(),
+                    upstream_model: Some("gemini-3.5-flash-lite".to_string()),
+                    input_cost_per_1m: 0.1,
+                    output_cost_per_1m: 0.4,
+                }],
+            },
+            // Unreachable upstream must gracefully fall back to its configured static model
+            UpstreamConfig {
+                id: "fallback-upstream".to_string(),
+                kind: UpstreamKind::Openai,
+                base_url: "http://127.0.0.1:1/v1".to_string(),
+                api_key: None,
+                api_key_env: None,
+                priority: 20,
+                enabled: true,
+                discover_models: true,
+                default_input_cost_per_1m: 0.5,
+                default_output_cost_per_1m: 1.5,
+                models: vec![ModelPricing {
+                    id: "static-fallback-model".to_string(),
+                    upstream_model: None,
+                    input_cost_per_1m: 0.5,
+                    output_cost_per_1m: 1.5,
+                }],
+            },
+        ],
+    };
+    let store = Store::connect(&cfg.database_url).await.unwrap();
+    let state = Arc::new(AppState::new(cfg, store).unwrap());
+    let app = build_router(state);
+
+    // 1. First /v1/models call fetches live models, strips models/ prefix, filters Claude/Anthropic, keeps fallback
+    let resp1 = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/v1/models")
+                .header("authorization", "Bearer sk-master-live")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp1.status(), StatusCode::OK);
+    let body1 = body_json(resp1).await;
+    let ids: Vec<String> = body1["data"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|m| m["id"].as_str().unwrap().to_string())
+        .collect();
+    assert!(ids.contains(&"gemini-3.5-flash-lite".to_string()));
+    assert!(ids.contains(&"gemini-4-neon".to_string()));
+    assert!(ids.contains(&"gemini-4-carbon".to_string()));
+    assert!(ids.contains(&"static-fallback-model".to_string()));
+    assert!(!ids.iter().any(|id| id.contains("claude") || id.contains("anthropic")));
+    assert_eq!(hits.load(Ordering::SeqCst), 1);
+
+    // 2. Second /v1/models call hits TTL cache (still 1 upstream fetch)
+    let resp2 = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/v1/models")
+                .header("authorization", "Bearer sk-master-live")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp2.status(), StatusCode::OK);
+    assert_eq!(hits.load(Ordering::SeqCst), 1);
+
+    // 3. Dynamically discovered model can be invoked via /v1/chat/completions
+    let chat = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v1/chat/completions")
+                .header("authorization", "Bearer sk-master-live")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    json!({
+                        "model": "gemini-4-neon",
+                        "messages": [{"role": "user", "content": "ping"}]
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(chat.status(), StatusCode::OK);
+    assert_eq!(body_json(chat).await["model"], "gemini-4-neon");
+
+    // 4. Disallowed Claude model is blocked with 403 even with master key
+    let blocked = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v1/chat/completions")
+                .header("authorization", "Bearer sk-master-live")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    json!({
+                        "model": "claude-sonnet-4-5",
+                        "messages": [{"role": "user", "content": "ping"}]
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(blocked.status(), StatusCode::FORBIDDEN);
 }
