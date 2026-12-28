@@ -46,6 +46,15 @@ pub struct UpstreamConfig {
     pub priority: u32,
     #[serde(default = "default_enabled")]
     pub enabled: bool,
+    /// Dynamically discover live models via upstream `/models` (default: true).
+    #[serde(default = "default_discover_models")]
+    pub discover_models: bool,
+    /// Default input cost per 1M tokens for dynamically discovered models not explicitly listed in `models`.
+    #[serde(default = "default_input_cost")]
+    pub default_input_cost_per_1m: f64,
+    /// Default output cost per 1M tokens for dynamically discovered models not explicitly listed in `models`.
+    #[serde(default = "default_output_cost")]
+    pub default_output_cost_per_1m: f64,
     #[serde(default)]
     pub models: Vec<ModelPricing>,
 }
@@ -55,6 +64,10 @@ fn default_priority() -> u32 {
 }
 
 fn default_enabled() -> bool {
+    true
+}
+
+fn default_discover_models() -> bool {
     true
 }
 

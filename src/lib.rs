@@ -5,6 +5,7 @@ pub mod quota;
 pub mod store;
 
 use crate::config::AppConfig;
+use crate::proxy::ModelCatalogCache;
 use crate::quota::RateLimiter;
 use crate::store::Store;
 use axum::routing::{get, post};
@@ -18,6 +19,7 @@ pub struct AppState {
     pub store: Store,
     pub limiter: RateLimiter,
     pub http: reqwest::Client,
+    pub model_cache: ModelCatalogCache,
 }
 
 impl AppState {
@@ -30,6 +32,7 @@ impl AppState {
             store,
             limiter: RateLimiter::new(),
             http,
+            model_cache: ModelCatalogCache::new(Duration::from_secs(300)),
         })
     }
 }

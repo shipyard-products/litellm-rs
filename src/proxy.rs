@@ -11,9 +11,154 @@ use bytes::Bytes;
 use chrono::Utc;
 use futures_util::StreamExt;
 use serde_json::{Value, json};
+use std::collections::{BTreeSet, HashMap};
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
+use tokio::sync::RwLock;
 use uuid::Uuid;
+
+const DISCOVERY_TIMEOUT_SECS: u64 = 10;
+
+/// Strict No Claude policy filter: reject any Claude / Anthropic / Bedrock-Claude model IDs.
+pub fn is_disallowed_model_id(id: &str) -> bool {
+    let lower = id.to_ascii_lowercase();
+    lower.contains("claude") || lower.contains("anthropic")
+}
+
+/// Normalize upstream model IDs (e.g. Google AI Studio returns `models/gemini-...`).
+pub fn normalize_model_id(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    let stripped = trimmed.strip_prefix("models/").unwrap_or(trimmed).trim();
+    if stripped.is_empty() || is_disallowed_model_id(stripped) {
+        return None;
+    }
+    Some(stripped.to_string())
+}
+
+#[derive(Clone)]
+struct CachedUpstreamModels {
+    fetched_at: Instant,
+    models: Vec<String>,
+}
+
+/// Short-TTL cache for live upstream `/models` discovery.
+#[derive(Clone)]
+pub struct ModelCatalogCache {
+    ttl: Duration,
+    entries: Arc<RwLock<HashMap<String, CachedUpstreamModels>>>,
+}
+
+impl ModelCatalogCache {
+    pub fn new(ttl: Duration) -> Self {
+        Self {
+            ttl,
+            entries: Arc::new(RwLock::new(HashMap::new())),
+        }
+    }
+
+    pub async fn get_or_fetch(&self, http: &reqwest::Client, upstream: &UpstreamConfig) -> Vec<String> {
+        if !upstream.enabled || !upstream.discover_models {
+            return Vec::new();
+        }
+        {
+            let guard = self.entries.read().await;
+            if let Some(entry) = guard.get(&upstream.id)
+                && entry.fetched_at.elapsed() < self.ttl
+            {
+                return entry.models.clone();
+            }
+        }
+
+        let fetched = fetch_upstream_models(http, upstream).await;
+        let mut guard = self.entries.write().await;
+        match fetched {
+            Ok(models) => {
+                guard.insert(
+                    upstream.id.clone(),
+                    CachedUpstreamModels {
+                        fetched_at: Instant::now(),
+                        models: models.clone(),
+                    },
+                );
+                models
+            }
+            Err(err) => {
+                tracing::warn!(
+                    upstream_id = %upstream.id,
+                    error = %err,
+                    "upstream live model discovery failed; falling back to cached/configured models"
+                );
+                if let Some(stale) = guard.get(&upstream.id) {
+                    stale.models.clone()
+                } else {
+                    Vec::new()
+                }
+            }
+        }
+    }
+
+    pub async fn contains_discovered(&self, upstream_id: &str, model: &str) -> bool {
+        let guard = self.entries.read().await;
+        guard
+            .get(upstream_id)
+            .map(|entry| entry.models.iter().any(|m| m == model))
+            .unwrap_or(false)
+    }
+}
+
+async fn fetch_upstream_models(
+    http: &reqwest::Client,
+    upstream: &UpstreamConfig,
+) -> Result<Vec<String>, String> {
+    if upstream.kind == UpstreamKind::Anthropic {
+        return Ok(Vec::new());
+    }
+    let url = join_upstream_url(&upstream.base_url, "/v1/models");
+    let mut req = http
+        .get(&url)
+        .timeout(Duration::from_secs(DISCOVERY_TIMEOUT_SECS));
+    if let Some(key) = upstream.resolve_api_key() {
+        req = req.bearer_auth(key);
+    }
+    let resp = req
+        .send()
+        .await
+        .map_err(|e| format!("request error: {e}"))?;
+    if !resp.status().is_success() {
+        return Err(format!("HTTP {}", resp.status().as_u16()));
+    }
+    let payload: Value = resp
+        .json()
+        .await
+        .map_err(|e| format!("invalid JSON: {e}"))?;
+
+    let mut seen = BTreeSet::new();
+    let mut out = Vec::new();
+    if let Some(items) = payload.get("data").and_then(|v| v.as_array()) {
+        for item in items {
+            if let Some(raw_id) = item.get("id").and_then(|v| v.as_str())
+                && let Some(id) = normalize_model_id(raw_id)
+                && seen.insert(id.clone())
+            {
+                out.push(id);
+            }
+        }
+    } else if let Some(items) = payload.get("models").and_then(|v| v.as_array()) {
+        for item in items {
+            let raw_id = item
+                .get("id")
+                .or_else(|| item.get("name"))
+                .and_then(|v| v.as_str());
+            if let Some(raw) = raw_id
+                && let Some(id) = normalize_model_id(raw)
+                && seen.insert(id.clone())
+            {
+                out.push(id);
+            }
+        }
+    }
+    Ok(out)
+}
 
 pub enum CallerIdentity {
     Master,
@@ -108,20 +253,41 @@ pub async fn list_models(
         Err(resp) => return resp,
     };
 
-    let mut seen = std::collections::BTreeSet::new();
+    let mut seen = BTreeSet::new();
     let mut data = Vec::new();
-    for u in &state.config.upstreams {
-        if !u.enabled {
-            continue;
+
+    // Sort enabled upstreams by priority so primary upstreams claim overlapping model IDs first.
+    let mut upstreams: Vec<&UpstreamConfig> = state
+        .config
+        .upstreams
+        .iter()
+        .filter(|u| u.enabled && u.kind != UpstreamKind::Anthropic)
+        .collect();
+    upstreams.sort_by_key(|u| u.priority);
+
+    for u in upstreams {
+        // Configured models first (preserves curated ordering and guaranteed fallback on upstream error).
+        let mut candidate_ids: Vec<String> = u
+            .models
+            .iter()
+            .filter_map(|m| normalize_model_id(&m.id))
+            .collect();
+
+        // Merge live upstream `/models` discovery (TTL-cached, No Claude filtered).
+        if u.discover_models {
+            let discovered = state.model_cache.get_or_fetch(&state.http, u).await;
+            candidate_ids.extend(discovered);
         }
-        for m in &u.models {
+
+        for id in candidate_ids {
             if let CallerIdentity::VirtualKey(ref vk) = caller
-                && !vk.allows_model(&m.id) {
-                    continue;
-                }
-            if seen.insert(m.id.clone()) {
+                && !vk.allows_model(&id)
+            {
+                continue;
+            }
+            if seen.insert(id.clone()) {
                 data.push(json!({
-                    "id": m.id,
+                    "id": id,
                     "object": "model",
                     "owned_by": format!("{:?}", u.kind).to_lowercase(),
                     "litellm_provider": u.id
@@ -191,22 +357,57 @@ fn check_quota_and_rate(
     }
 }
 
-fn resolve_candidates<'a>(
-    upstreams: &'a [UpstreamConfig],
+async fn resolve_candidates<'a>(
+    state: &'a AppState,
     model: &str,
     anthropic_only: bool,
-) -> Vec<(&'a UpstreamConfig, &'a ModelPricing)> {
-    let mut matches: Vec<(&UpstreamConfig, &ModelPricing)> = upstreams
+) -> Vec<(&'a UpstreamConfig, ModelPricing)> {
+    if is_disallowed_model_id(model) {
+        return Vec::new();
+    }
+    let mut matches: Vec<(&UpstreamConfig, ModelPricing)> = state
+        .config
+        .upstreams
         .iter()
-        .filter(|u| u.enabled)
-        .filter(|u| !anthropic_only || u.kind == UpstreamKind::Anthropic || u.kind == UpstreamKind::NewApi || u.kind == UpstreamKind::Sub2api)
+        .filter(|u| u.enabled && u.kind != UpstreamKind::Anthropic)
+        .filter(|u| !anthropic_only || u.kind == UpstreamKind::NewApi || u.kind == UpstreamKind::Sub2api)
         .filter_map(|u| {
             u.models
                 .iter()
                 .find(|m| m.id == model)
-                .map(|m| (u, m))
+                .map(|m| (u, m.clone()))
         })
         .collect();
+
+    if matches.is_empty() && !anthropic_only {
+        let mut upstreams: Vec<&UpstreamConfig> = state
+            .config
+            .upstreams
+            .iter()
+            .filter(|u| u.enabled && u.discover_models && u.kind != UpstreamKind::Anthropic)
+            .collect();
+        upstreams.sort_by_key(|u| u.priority);
+
+        for u in upstreams {
+            let mut found = state.model_cache.contains_discovered(&u.id, model).await;
+            if !found {
+                let refreshed = state.model_cache.get_or_fetch(&state.http, u).await;
+                found = refreshed.iter().any(|m| m == model);
+            }
+            if found {
+                matches.push((
+                    u,
+                    ModelPricing {
+                        id: model.to_string(),
+                        upstream_model: Some(model.to_string()),
+                        input_cost_per_1m: u.default_input_cost_per_1m,
+                        output_cost_per_1m: u.default_output_cost_per_1m,
+                    },
+                ));
+            }
+        }
+    }
+
     matches.sort_by_key(|(u, _)| u.priority);
     matches
 }
@@ -249,12 +450,20 @@ async fn proxy_completion(
         return error_json(StatusCode::BAD_REQUEST, "invalid_request", "missing 'model' field");
     };
 
+    if is_disallowed_model_id(&model) {
+        return error_json(
+            StatusCode::FORBIDDEN,
+            "model_disallowed",
+            &format!("model '{model}' is blocked by gateway policy"),
+        );
+    }
+
     if let CallerIdentity::VirtualKey(ref vk) = caller
         && let Err(resp) = check_quota_and_rate(&state, vk, &model) {
             return resp;
         }
 
-    let candidates = resolve_candidates(&state.config.upstreams, &model, anthropic_mode);
+    let candidates = resolve_candidates(&state, &model, anthropic_mode).await;
     if candidates.is_empty() {
         return error_json(
             StatusCode::BAD_REQUEST,
@@ -372,7 +581,7 @@ async fn proxy_completion(
         };
 
         let (prompt_tokens, completion_tokens, total_tokens) = extract_usage_from_json(&resp_bytes);
-        let cost = compute_cost(pricing, prompt_tokens, completion_tokens);
+        let cost = compute_cost(&pricing, prompt_tokens, completion_tokens);
         state
             .limiter
             .record_tokens(&key_hash, total_tokens.max(0) as u64);
