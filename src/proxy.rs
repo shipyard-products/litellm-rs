@@ -22,7 +22,7 @@ const DISCOVERY_TIMEOUT_SECS: u64 = 10;
 /// Strict No Claude policy filter: reject any Claude / Anthropic / Bedrock-Claude model IDs.
 pub fn is_disallowed_model_id(id: &str) -> bool {
     let lower = id.to_ascii_lowercase();
-    lower.contains("claude") || lower.contains("anthropic")
+    lower.contains("claude") || lower.contains("anthropic") || lower.contains("bedrock")
 }
 
 /// Normalize upstream model IDs (e.g. Google AI Studio returns `models/gemini-...`).

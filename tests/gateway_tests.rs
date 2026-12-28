@@ -275,7 +275,8 @@ async fn test_live_model_discovery_ttl_cache_no_claude_and_fallback() {
                             { "id": "models/gemini-4-neon" },
                             { "id": "models/gemini-4-carbon" },
                             { "id": "models/claude-sonnet-4-5" },
-                            { "id": "anthropic/claude-opus" }
+                            { "id": "anthropic/claude-opus" },
+                            { "id": "aws-bedrock-claude" }
                         ]
                     }))
                 }
@@ -381,7 +382,7 @@ async fn test_live_model_discovery_ttl_cache_no_claude_and_fallback() {
     assert!(ids.contains(&"gemini-4-neon".to_string()));
     assert!(ids.contains(&"gemini-4-carbon".to_string()));
     assert!(ids.contains(&"static-fallback-model".to_string()));
-    assert!(!ids.iter().any(|id| id.contains("claude") || id.contains("anthropic")));
+    assert!(!ids.iter().any(|id| id.contains("claude") || id.contains("anthropic") || id.contains("bedrock")));
     assert_eq!(hits.load(Ordering::SeqCst), 1);
 
     // 2. Second /v1/models call hits TTL cache (still 1 upstream fetch)
@@ -443,4 +444,25 @@ async fn test_live_model_discovery_ttl_cache_no_claude_and_fallback() {
         .await
         .unwrap();
     assert_eq!(blocked.status(), StatusCode::FORBIDDEN);
+
+    let blocked_bedrock = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v1/chat/completions")
+                .header("authorization", "Bearer sk-master-live")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    json!({
+                        "model": "aws-bedrock-claude",
+                        "messages": [{"role": "user", "content": "ping"}]
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(blocked_bedrock.status(), StatusCode::FORBIDDEN);
 }
